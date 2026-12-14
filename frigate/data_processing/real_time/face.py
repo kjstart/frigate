@@ -18,8 +18,12 @@ from frigate.comms.event_metadata_updater import (
 )
 from frigate.comms.inter_process import InterProcessRequestor
 from frigate.config import FrigateConfig
-from frigate.const import FACE_DIR
-from frigate.data_processing.common.face.detector import FaceDetector
+from frigate.const import CONFIG_DIR, FACE_DIR
+from frigate.data_processing.common.face.detector import (
+    MAX_LANDMARK_FIT_ERROR,
+    FaceDetector,
+    landmark_fit_error,
+)
 from frigate.data_processing.common.face.recognizer import (
     ArcFaceRecognizer,
     FaceNetRecognizer,
@@ -33,6 +37,7 @@ from frigate.util.path import safe_join, sanitize_path_component
 
 from ..types import DataProcessorMetrics
 from .api import RealTimeProcessorApi
+from .mask import MASK_DETECTION_THRESHOLD, MASK_NAME, MaskWatch
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +64,8 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
         self.requires_face_detection = "face" not in self.config.objects.all_objects
         self.person_face_history: dict[str, list[tuple[str, float, int]]] = {}
         self.camera_current_people: dict[str, list[str]] = {}
+        # s12 patch: face mask detection
+        self.mask = MaskWatch(os.path.join(CONFIG_DIR, "s12_models/mask.onnx"))
         self.recognizer: FaceRecognizer
         self.faces_per_second = EventsPerSecond()
         self.inference_speed = InferenceSpeed(self.metrics.face_rec_speed)
@@ -139,6 +146,9 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
 
         face: dict[str, Any] | None = None
         face_box: tuple[int, int, int, int]
+        # s12 patch: a face only found below the normal threshold is checked for a
+        # mask and nothing else
+        mask_only = False
 
         if self.requires_face_detection:
             logger.debug("Running manual face detection.")
@@ -156,8 +166,18 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
                 person, self.face_config.detection_threshold
             )
 
+            if detection is None and self.mask.session is not None:
+                detection = self.face_detector.detect(person, MASK_DETECTION_THRESHOLD)
+                mask_only = detection is not None
+
             if detection is None:
                 logger.debug("Detected no faces for person object.")
+                return
+
+            # s12 patch: a detection whose points do not form a face (back of a head,
+            # a smear) is neither matched to a name nor counted as unrecognized
+            if landmark_fit_error(detection.landmarks) > MAX_LANDMARK_FIT_ERROR:
+                logger.debug(f"No facial points found for {id}")
                 return
 
             face_box = detection.face
@@ -221,6 +241,18 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
 
         if face_frame.size == 0:
             logger.debug(f"Empty face crop for {id}")
+            return
+
+        # s12 patch: a masked face is reported as such and never matched to a name.
+        # Checked before the blur filter, which would drop many masked faces.
+        if not obj_data.get("sub_label"):
+            masked = self.mask.look(id, face_frame)
+
+            if masked is not None:
+                self.__handle_mask(id, camera, start, face_frame, masked)
+                return
+
+        if mask_only:
             return
 
         # s12 patch: a blurry crop is not scored, saved or counted as an attempt
@@ -287,6 +319,43 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
                 EventMetadataTypeEnum.sub_label.value,
             )
 
+        self.__update_metrics(datetime.datetime.now().timestamp() - start)
+
+    def __handle_mask(
+        self,
+        id: str,
+        camera: str,
+        start: float,
+        face_frame: np.ndarray,
+        masked: tuple[float, bool],
+    ) -> None:
+        """s12 patch: a frame that looks masked; announce once it is confirmed."""
+        score, confirmed = masked
+
+        if not confirmed:
+            return
+
+        score = round(max(score, self.face_config.recognition_threshold), 2)
+        self.write_face_attempt(
+            face_frame, id, datetime.datetime.now().timestamp(), MASK_NAME, score
+        )
+        self.requestor.send_data(
+            "tracked_object_update",
+            json.dumps(
+                {
+                    "type": TrackedObjectUpdateTypesEnum.face,
+                    "name": MASK_NAME,
+                    "score": score,
+                    "attempt_name": MASK_NAME,
+                    "id": id,
+                    "camera": camera,
+                    "timestamp": start,
+                }
+            ),
+        )
+        self.sub_label_publisher.publish(
+            (id, MASK_NAME, score), EventMetadataTypeEnum.sub_label.value
+        )
         self.__update_metrics(datetime.datetime.now().timestamp() - start)
 
     def handle_request(
@@ -424,6 +493,8 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
         return None
 
     def expire_object(self, object_id: str, camera: str) -> None:
+        self.mask.forget(object_id)
+
         if object_id in self.person_face_history:
             self.person_face_history.pop(object_id)
 
