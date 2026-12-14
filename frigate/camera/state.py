@@ -61,6 +61,8 @@ class CameraState:
         # Minimum object area thresholds for fast-tracking updates to secondary
         # face/LPR pipelines when using a model without built-in detection.
         self.face_recognition_min_obj_area: int = 0
+        # s12 patch: last frame time each person was sent to face recognition
+        self.face_ticks: dict[str, float] = {}
         self.lpr_min_obj_area: int = 0
         self.lp_objects = {
             label
@@ -469,6 +471,19 @@ class CameraState:
                 for c in self.callbacks["update"]:
                     c(self.name, updated_obj, frame_name, frame_time)
                 updated_obj.last_published = frame_time
+                self.face_ticks[id] = frame_time
+            elif (
+                # s12 patch: upstream only reaches face recognition when the
+                # person moves or grows, so someone standing still is skipped
+                obj_label == "person"
+                and self.face_recognition_min_obj_area > 0
+                and not updated_obj.false_positive
+                and updated_obj.obj_data["frame_time"] == frame_time
+                and frame_time - self.face_ticks.get(id, 0) >= 0.4
+            ):
+                for c in self.callbacks["face_tick"]:
+                    c(self.name, updated_obj, frame_name, frame_time)
+                self.face_ticks[id] = frame_time
 
             # send MQTT snapshot when object first enters a required zone,
             # since the initial snapshot at creation time is blocked before
@@ -485,6 +500,7 @@ class CameraState:
         for id in removed_ids:
             # publish events to mqtt
             removed_obj = tracked_objects[id]
+            self.face_ticks.pop(id, None)
             if "end_time" not in removed_obj.obj_data:
                 removed_obj.obj_data["end_time"] = frame_time
                 logger.debug(f"{self.name}: end callback for object {id}")

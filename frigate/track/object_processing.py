@@ -168,6 +168,21 @@ class TrackedObjectProcessor(threading.Thread):
                 )
             )
 
+        def face_tick(
+            camera: str, obj: TrackedObject, frame_name: str, frame_time: float
+        ) -> None:
+            # s12 patch: internal update for face recognition, nothing on MQTT
+            self.event_sender.publish(
+                (
+                    EventTypeEnum.tracked_object,
+                    EventStateEnum.update,
+                    camera,
+                    frame_name,
+                    obj.to_dict(),
+                    frame_time,
+                )
+            )
+
         def autotrack(
             camera: str, obj: TrackedObject, frame_name: str, frame_time: float
         ) -> None:
@@ -260,6 +275,7 @@ class TrackedObjectProcessor(threading.Thread):
         camera_state.on("start", start)
         camera_state.on("autotrack", autotrack)
         camera_state.on("update", update)
+        camera_state.on("face_tick", face_tick)
         camera_state.on("end", end)
         camera_state.on("snapshot", snapshot)
         camera_state.on("camera_activity", camera_activity)

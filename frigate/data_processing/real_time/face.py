@@ -37,8 +37,11 @@ from .api import RealTimeProcessorApi
 logger = logging.getLogger(__name__)
 
 
-MAX_FACES_ATTEMPTS_AFTER_REC = 6
-MAX_FACE_ATTEMPTS = 12
+# s12 patch: frames are sampled steadily now, so allow more attempts
+MAX_FACES_ATTEMPTS_AFTER_REC = 30
+MAX_FACE_ATTEMPTS = 60
+# s12 patch: faces with a lower Laplacian variance are too blurry to be judged
+MIN_FACE_SHARPNESS = float(os.environ.get("FRIGATE_FACE_MIN_SHARPNESS", "250"))
 
 
 class FaceRealTimeProcessor(RealTimeProcessorApi):
@@ -211,6 +214,13 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
 
         if face_frame.size == 0:
             logger.debug(f"Empty face crop for {id}")
+            return
+
+        # s12 patch: a blurry crop is not scored, saved or counted as an attempt
+        sharpness = cv2.Laplacian(face_frame, cv2.CV_64F).var()
+
+        if sharpness < MIN_FACE_SHARPNESS:
+            logger.debug(f"Face for {id} is too blurry ({sharpness:.0f})")
             return
 
         res = self.recognizer.classify(face_frame)
