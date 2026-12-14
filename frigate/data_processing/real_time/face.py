@@ -161,6 +161,13 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
                 return
 
             face_box = detection.face
+
+            # s12 patch: a person's own face is in the upper half of their box; a lower
+            # one is someone else standing close and must not count for this person
+            if face_box[1] + face_box[3] > person.shape[0]:
+                logger.debug(f"Face for {id} is too low in the person box")
+                return
+
             face_frame = person[
                 max(0, face_box[1]) : min(frame.shape[0], face_box[3]),
                 max(0, face_box[0]) : min(frame.shape[1], face_box[2]),
