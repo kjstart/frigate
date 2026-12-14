@@ -272,6 +272,8 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
                     "type": TrackedObjectUpdateTypesEnum.face,
                     "name": weighted_sub_label,
                     "score": weighted_score,
+                    # s12 patch: what this one face matched, before confirmation
+                    "attempt_name": sub_label,
                     "id": id,
                     "camera": camera,
                     "timestamp": start,
